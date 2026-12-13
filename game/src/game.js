@@ -1,75 +1,98 @@
 "use strict";
 /*
- * Emberfall Tactics — state, turn flow, combat, enemy AI and input.
+ * Emberfall Tactics — state, alur giliran, pertarungan, AI musuh, input.
  *
- * A complete three-chapter tactics campaign: command five heroes on a
- * 12×9 grid, read the forecast, spend cooldown powers wisely, and
- * bring down the Ash Warlord. Rendering lives in render.js, the
- * rulebook in data.js, the synthesized score in audio.js.
+ * Kampanye taktik tiga bab yang utuh: pimpin lima hero di grid 12×9,
+ * baca ramalan duel sebelum menyerang, hemat kemampuan ber-cooldown,
+ * dan jatuhkan Ash Warlord. Pembagian tugas antarberkas:
+ *   data.js   — buku aturan statis (medan, arketipe, bab)
+ *   audio.js  — musik dan efek yang disintesis
+ *   render.js — semua gambar canvas (Painter)
+ *   game.js   — berkas ini: aturan main dan interaksi
  */
 
 const board = document.getElementById("game");
 const g2 = board.getContext("2d");
 
-// The whole mutable game state in one object the painter can read.
+// Kemajuan hero yang terbawa antar bab; nilai awalnya serba nol.
+function freshProgress() {
+  return PARTY.map(() => ({
+    level: 1, xp: 0, bonusHp: 0, bonusAtk: 0, bonusDef: 0,
+  }));
+}
+
+/*
+ * Seluruh state permainan yang bisa berubah, dalam satu objek yang
+ * dibaca Painter tiap frame. Layar yang mungkin: title, battle,
+ * victory, defeat. Fase di dalam battle: player atau enemy.
+ */
 const S = {
-  screen: "title",           // title | battle | victory | defeat
+  screen: "title",
   showHelp: false,
   mapIndex: 0,
   map: CHAPTERS[0],
-  unlocked: 0,               // furthest chapter open on the title sheet
+  unlocked: 0, // bab terjauh yang terbuka di lembar judul
   units: [],
   turn: 1,
-  phase: "player",           // player | enemy
-  selected: null,
-  acting: null,
-  hover: null,
+  phase: "player",
+  selected: null, // hero yang sedang diperintah
+  acting: null, // musuh yang sedang beraksi (cincin emas di pita)
+  hover: null, // ubin di bawah kursor mouse
   hoverUnit: null,
-  cursor: { x: 1, y: 4 },
-  moveTiles: null,
+  cursor: { x: 1, y: 4 }, // kursor keyboard
+  moveTiles: null, // Map "x,y" -> node jangkauan gerak
   attackTiles: [],
   healTiles: [],
   abilityTiles: [],
-  abilityMode: null,
+  abilityMode: null, // "pierce" | "nova" saat memilih sasaran
   pathPreview: null,
-  forecast: null,
-  threatTiles: null,
+  forecast: null, // ramalan duel yang sedang ditampilkan
+  threatTiles: null, // Set "x,y" zona bahaya, bila overlay menyala
   showThreat: false,
   log: [],
-  floaters: [],
+  floaters: [], // teks melayang (damage, heal, level up)
   particles: [],
   projectiles: [],
-  buttons: [],
+  buttons: [], // diisi ulang Painter tiap frame
   banner: null,
   mouse: { x: -99, y: -99 },
   muted: false,
-  animating: false,
-  speed: 1,
+  animating: false, // true selama animasi berjalan; input dikunci
+  speed: 1, // pengali kecepatan animasi (playtest menaikkannya)
   shakeUntil: 0,
   kills: 0,
   damageDealt: 0,
   nextId: 1,
-  heroProgress: PARTY.map(() =>
-    ({ level: 1, xp: 0, bonusHp: 0, bonusAtk: 0, bonusDef: 0 })),
-  progressAtMapStart: null,
+  heroProgress: freshProgress(),
+  progressAtMapStart: null, // salinan untuk tombol retry
 };
 
-// ---- grid shorthand ---------------------------------------------------------
+/* ---------- singkatan grid ---------- */
+
 const cellKey = (x, y) => x + "," + y;
 const insideGrid = (x, y) => x >= 0 && y >= 0 && x < GRID_W && y < GRID_H;
 const manhattan = (ax, ay, bx, by) => Math.abs(ax - bx) + Math.abs(ay - by);
-const groundAt = (x, y) => GROUND[S.map.rows[y][x]];
 const groundChar = (x, y) => S.map.rows[y][x];
-const occupant = (x, y) =>
-  S.units.find((u) => u.alive && u.x === x && u.y === y) || null;
-const aliveOn = (side) => S.units.filter((u) => u.alive && u.side === side);
+const groundAt = (x, y) => GROUND[groundChar(x, y)];
 const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-// ---- feedback helpers ---------------------------------------------------------
+// Unit hidup yang menempati ubin itu, atau null.
+function occupant(x, y) {
+  return S.units.find((u) => u.alive && u.x === x && u.y === y) || null;
+}
+
+// Semua unit hidup dari satu pihak, urutan spawn.
+function aliveOn(side) {
+  return S.units.filter((u) => u.alive && u.side === side);
+}
+
+/* ---------- umpan balik: log, spanduk, teks melayang, percik ---------- */
+
 function note(line) {
   S.log.push(line);
   if (S.log.length > 40) S.log.shift();
 }
+
 function showBanner(text, sub, colour, ms) {
   const now = performance.now();
   S.banner = {
@@ -80,17 +103,23 @@ function showBanner(text, sub, colour, ms) {
     until: now + (ms || 1500),
   };
 }
+
 function popText(x, y, text, colour, size) {
   S.floaters.push({
-    x, y, text, color: colour, size: size || 22,
-    born: performance.now(), life: 1150,
+    x, y, text,
+    color: colour,
+    size: size || 22,
+    born: performance.now(),
+    life: 1150,
   });
 }
+
 function sparks(x, y, colour, count, speed) {
   const total = count || 14;
+  const pace = speed || 130;
   for (let i = 0; i < total; i++) {
     const angle = Math.random() * Math.PI * 2;
-    const velocity = (0.4 + Math.random()) * (speed || 130);
+    const velocity = (0.4 + Math.random()) * pace;
     S.particles.push({
       x, y,
       vx: Math.cos(angle) * velocity,
@@ -103,7 +132,9 @@ function sparks(x, y, colour, count, speed) {
   }
 }
 
-// ---- chapter setup --------------------------------------------------------------
+/* ---------- menyiapkan bab ---------- */
+
+// Satu unit dari spesifikasinya; statistik dasar datang dari arketipe.
 function spawnUnit(spec, side, mapIndex) {
   const arch = ARCHETYPES[spec.cls];
   const u = {
@@ -134,7 +165,7 @@ function spawnUnit(spec, side, mapIndex) {
     bobSeed: Math.random() * 6.28,
     preMove: null,
   };
-  if (side === "enemy" && mapIndex > 0) { // later chapters hit harder
+  if (side === "enemy" && mapIndex > 0) { // bab lanjutan memukul lebih keras
     u.maxHp += mapIndex * 3;
     u.hp = u.maxHp;
     if (mapIndex === 2) u.atk += 1;
@@ -142,15 +173,8 @@ function spawnUnit(spec, side, mapIndex) {
   return u;
 }
 
-function loadChapter(mapIndex, freshCampaign) {
-  if (freshCampaign) {
-    S.heroProgress = PARTY.map(() =>
-      ({ level: 1, xp: 0, bonusHp: 0, bonusAtk: 0, bonusDef: 0 }));
-    S.unlocked = Math.max(S.unlocked, 0);
-  }
-  S.mapIndex = mapIndex;
-  S.map = CHAPTERS[mapIndex];
-  S.progressAtMapStart = JSON.parse(JSON.stringify(S.heroProgress));
+// Kosongkan sisa pertempuran sebelumnya sebelum bab baru dimulai.
+function resetBattleState() {
   S.units = [];
   S.nextId = 1;
   S.turn = 1;
@@ -166,11 +190,20 @@ function loadChapter(mapIndex, freshCampaign) {
   S.forecast = null;
   S.abilityMode = null;
   S.threatTiles = null;
+}
+
+function loadChapter(mapIndex, freshCampaign) {
+  if (freshCampaign) S.heroProgress = freshProgress();
+  S.mapIndex = mapIndex;
+  S.map = CHAPTERS[mapIndex];
+  // Potret kemajuan saat bab dimulai, untuk mengembalikan keadaan retry.
+  S.progressAtMapStart = JSON.parse(JSON.stringify(S.heroProgress));
+  resetBattleState();
 
   PARTY.forEach((member, i) => {
-    const start = S.map.heroes[i];
+    const [startX, startY] = S.map.heroes[i];
     const u = spawnUnit(
-      { cls: member.cls, name: member.name, x: start[0], y: start[1] },
+      { cls: member.cls, name: member.name, x: startX, y: startY },
       "player", mapIndex);
     const growth = S.heroProgress[i];
     u.level = growth.level;
@@ -195,7 +228,7 @@ function loadChapter(mapIndex, freshCampaign) {
   syncDanger();
 }
 
-// Remember how the party grew, so the next chapter inherits it.
+// Ingat pertumbuhan rombongan supaya bab berikutnya mewarisinya.
 function stashPartyGrowth() {
   for (const u of S.units) {
     if (u.side !== "player" || u.heroIndex === undefined) continue;
@@ -210,10 +243,15 @@ function stashPartyGrowth() {
   }
 }
 
-// ---- movement and weapon bands -----------------------------------------------------
-// Dijkstra over terrain costs. Enemies block the way; allies may be
-// passed through but never stopped on. Returns a Map keyed "x,y" of
-// {x, y, cost, path} for every tile the unit can end its move on.
+/* ---------- gerak dan pita senjata ---------- */
+
+const STEP_DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+/*
+ * Dijkstra di atas biaya medan. Musuh menghalangi jalan; sekutu boleh
+ * dilewati tetapi tidak boleh dijadikan tempat berhenti. Hasilnya Map
+ * berkunci "x,y" berisi {x, y, cost, path} untuk tiap ubin tujuan.
+ */
 function floodReach(u, budget) {
   const origin = { x: u.x, y: u.y, cost: 0, path: [{ x: u.x, y: u.y }] };
   const best = new Map([[cellKey(u.x, u.y), origin]]);
@@ -221,9 +259,9 @@ function floodReach(u, budget) {
   while (frontier.length) {
     frontier.sort((a, b) => a.cost - b.cost);
     const current = frontier.shift();
-    for (const step of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nx = current.x + step[0];
-      const ny = current.y + step[1];
+    for (const [dx, dy] of STEP_DIRS) {
+      const nx = current.x + dx;
+      const ny = current.y + dy;
       if (!insideGrid(nx, ny)) continue;
       const entryCost = groundAt(nx, ny).cost;
       if (!isFinite(entryCost)) continue;
@@ -232,7 +270,8 @@ function floodReach(u, budget) {
       const total = current.cost + entryCost;
       if (total > budget) continue;
       const key = cellKey(nx, ny);
-      if (!best.has(key) || best.get(key).cost > total) {
+      const known = best.get(key);
+      if (!known || known.cost > total) {
         const node = {
           x: nx, y: ny, cost: total,
           path: current.path.concat([{ x: nx, y: ny }]),
@@ -242,40 +281,48 @@ function floodReach(u, budget) {
       }
     }
   }
-  for (const entry of Array.from(best)) {
-    const who = occupant(entry[1].x, entry[1].y);
-    if (who && who !== u) best.delete(entry[0]);
+  // Ubin yang ditempati unit lain bukan tujuan yang sah.
+  for (const [key, node] of Array.from(best)) {
+    const who = occupant(node.x, node.y);
+    if (who && who !== u) best.delete(key);
   }
   return best;
 }
 
-// Weapon band from a tile; a hill stretches ranged weapons by one.
+// Pita jangkauan senjata dari sebuah ubin; bukit memanjangkan senjata
+// jarak jauh sebanyak satu ubin.
 function reachBand(u, fromX, fromY) {
-  let lo = u.range[0];
-  let hi = u.range[1];
   const atX = fromX === undefined ? u.x : fromX;
   const atY = fromY === undefined ? u.y : fromY;
+  const lo = u.range[0];
+  let hi = u.range[1];
   if (hi > 1 && groundChar(atX, atY) === "H") hi += 1;
   return [lo, hi];
 }
+
+// Unit hidup dari pihak tertentu yang berada di dalam pita senjata.
 function unitsInBand(u, fromX, fromY, wantSide) {
-  const band = reachBand(u, fromX, fromY);
+  const [lo, hi] = reachBand(u, fromX, fromY);
   return S.units.filter((t) => {
     if (!t.alive || t.side !== wantSide) return false;
     const d = manhattan(fromX, fromY, t.x, t.y);
-    return d >= band[0] && d <= band[1];
+    return d >= lo && d <= hi;
   });
 }
+
+// Sekutu terluka yang bisa disembuhkan dari ubin itu (jangkauan 1–2).
 function mendTargets(u, fromX, fromY) {
   if (!ARCHETYPES[u.cls].healer) return [];
   return S.units.filter((t) => {
-    if (!t.alive || t.side !== u.side || t === u || t.hp >= t.maxHp) return false;
+    if (!t.alive || t.side !== u.side || t === u || t.hp >= t.maxHp) {
+      return false;
+    }
     const d = manhattan(fromX, fromY, t.x, t.y);
     return d >= 1 && d <= 2;
   });
 }
 
-// Every tile some enemy could move onto and then hit — the 👁 overlay.
+// Tiap ubin yang bisa dicapai musuh lalu dipukulnya — overlay 👁.
 function dangerZone() {
   const danger = new Set();
   for (const foe of aliveOn("enemy")) {
@@ -296,17 +343,29 @@ function dangerZone() {
   }
   return danger;
 }
+
 function syncDanger() {
   S.threatTiles = S.showThreat ? dangerZone() : null;
 }
 
-// ---- combat mathematics ---------------------------------------------------------------
+/* ---------- matematika pertarungan ---------- */
+
+/*
+ * Satu pukulan dihitung: kekuatan penyerang (bonus bukit untuk senjata
+ * jarak jauh, bonus terjangan cavalier), dikurangi zirah (sihir hanya
+ * menembus separuhnya) dan perlindungan medan. Piercing melewati
+ * perlindungan maupun avoid medan.
+ */
 function strikeMath(attacker, defender, opts) {
   const o = opts || {};
   const arch = ARCHETYPES[attacker.cls];
   let power = attacker.atk;
-  if (attacker.range[1] > 1 && groundChar(attacker.x, attacker.y) === "H") power += 1;
-  if (attacker.cls === "cavalier" && attacker.movedTiles >= 3 && !o.counter) power += 3;
+  if (attacker.range[1] > 1 && groundChar(attacker.x, attacker.y) === "H") {
+    power += 1;
+  }
+  if (attacker.cls === "cavalier" && attacker.movedTiles >= 3 && !o.counter) {
+    power += 3;
+  }
   const armour = defender.def * (arch.magic ? 0.5 : 1);
   const cover = o.pierce ? 0 : groundAt(defender.x, defender.y).def;
   const dmg = Math.max(1, Math.round(power - armour - cover));
@@ -316,10 +375,12 @@ function strikeMath(attacker, defender, opts) {
   return { dmg, hit, crit };
 }
 
+// Ramalan duel lengkap, termasuk serangan balasan bila masih terjangkau.
 function buildForecast(attacker, defender, opts) {
   const strike = strikeMath(attacker, defender, opts);
   const canCounter = defender.alive &&
-    unitsInBand(defender, defender.x, defender.y, attacker.side).includes(attacker);
+    unitsInBand(defender, defender.x, defender.y, attacker.side)
+      .includes(attacker);
   const counterStrike = canCounter
     ? strikeMath(defender, attacker, { counter: true }) : null;
   return {
@@ -336,6 +397,7 @@ function buildForecast(attacker, defender, opts) {
   };
 }
 
+// XP hanya untuk hero yang masih hidup; tiap 100 XP naik satu level.
 function awardXp(u, amount) {
   if (u.side !== "player" || !u.alive) return;
   u.xp += amount;
@@ -354,7 +416,9 @@ function awardXp(u, amount) {
   }
 }
 
-// ---- animation primitives -----------------------------------------------------------------
+/* ---------- primitif animasi ---------- */
+
+// Tween berbasis requestAnimationFrame; durasi dibagi kecepatan main.
 function tween(ms, onFrame) {
   return new Promise((resolve) => {
     const started = performance.now();
@@ -368,10 +432,12 @@ function tween(ms, onFrame) {
     requestAnimationFrame(stepFrame);
   });
 }
+
 const pause = (ms) => tween(ms, () => {});
-const smoothStep = (t) =>
+const easeInOut = (t) =>
   t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
 
+// Berjalan menyusuri jalur ubin demi ubin dengan lompatan kecil.
 async function walkPath(u, path) {
   AudioKit.cue("move");
   for (let i = 1; i < path.length; i++) {
@@ -380,7 +446,7 @@ async function walkPath(u, path) {
     const toX = Painter.midX(path[i].x);
     const toY = Painter.midY(path[i].y);
     await tween(120, (t) => {
-      const e = smoothStep(t);
+      const e = easeInOut(t);
       u.px = fromX + (toX - fromX) * e;
       u.py = fromY + (toY - fromY) * e - Math.sin(t * Math.PI) * 5;
     });
@@ -391,9 +457,11 @@ async function walkPath(u, path) {
   u.py = Painter.midY(u.y);
 }
 
+// Animasi serangan: proyektil melengkung untuk jarak jauh, terjangan
+// singkat untuk jarak dekat.
 async function strikeAnim(attacker, defender) {
-  const ranged = manhattan(attacker.x, attacker.y, defender.x, defender.y) > 1;
   const arch = ARCHETYPES[attacker.cls];
+  const ranged = manhattan(attacker.x, attacker.y, defender.x, defender.y) > 1;
   if (ranged) {
     AudioKit.cue(arch.magic ? "magic" : "bow");
     const shot = {
@@ -429,27 +497,31 @@ async function strikeAnim(attacker, defender) {
   }
 }
 
-// ---- resolving harm and healing ---------------------------------------------------------------
+/* ---------- menyelesaikan luka dan penyembuhan ---------- */
+
+// Terapkan damage; tangani kematian, hitungan kill, dan XP pembunuh.
 function dealDamage(target, amount, source) {
   target.hp -= amount;
   target.flashUntil = performance.now() + 260;
   sparks(target.px, target.py - 16, "#e85d4f", 13, 140);
   if (source && source.side === "player") S.damageDealt += amount;
-  if (target.hp <= 0 && target.alive) {
-    target.hp = 0;
-    target.alive = false;
-    sparks(target.px, target.py - 12, "#f3e9d2", 26, 180);
-    popText(target.px, target.py - 56, "☠ " + target.name + " falls", "#ffb0a0", 20);
-    AudioKit.cue("death");
-    note(target.name + " (" + ARCHETYPES[target.cls].label + ") is defeated.");
-    if (source && source.side === "player") {
-      S.kills += 1;
-      awardXp(source, 30);
-    }
-    if (S.selected === target) dropSelection();
+  if (target.hp > 0 || !target.alive) return;
+  target.hp = 0;
+  target.alive = false;
+  sparks(target.px, target.py - 12, "#f3e9d2", 26, 180);
+  popText(target.px, target.py - 56, "☠ " + target.name + " falls",
+          "#ffb0a0", 20);
+  AudioKit.cue("death");
+  note(target.name + " (" + ARCHETYPES[target.cls].label + ") is defeated.");
+  if (source && source.side === "player") {
+    S.kills += 1;
+    awardXp(source, 30);
   }
+  if (S.selected === target) dropSelection();
 }
 
+// Satu pertukaran pukulan, termasuk serangan balasan sekali bila
+// pembela selamat dan penyerang masih dalam jangkauan senjatanya.
 async function exchangeBlows(attacker, defender, opts) {
   const o = opts || {};
   const strike = strikeMath(attacker, defender, o);
@@ -473,9 +545,10 @@ async function exchangeBlows(attacker, defender, opts) {
   dealDamage(defender, dmg, attacker);
   awardXp(attacker, 12);
   await pause(280);
-  // A surviving defender in range answers back — once.
-  if (!o.noCounter && defender.alive &&
-      unitsInBand(defender, defender.x, defender.y, attacker.side).includes(attacker)) {
+  const canAnswer = !o.noCounter && defender.alive &&
+    unitsInBand(defender, defender.x, defender.y, attacker.side)
+      .includes(attacker);
+  if (canAnswer) {
     note(defender.name + " counterattacks!");
     await exchangeBlows(defender, attacker, { counter: true, noCounter: true });
   }
@@ -492,11 +565,12 @@ async function mendAlly(healer, target, amount) {
   await pause(380);
 }
 
-// True when the battle just ended (victory or defeat sheet is up).
+// True bila pertempuran baru saja berakhir (lembar hasil sudah naik).
 function settleBattle() {
   if (S.screen !== "battle") return true;
   const boss = S.units.find((u) => ARCHETYPES[u.cls].boss);
-  if (aliveOn("enemy").length === 0 || (boss && !boss.alive)) {
+  const foesGone = aliveOn("enemy").length === 0 || (boss && !boss.alive);
+  if (foesGone) {
     S.screen = "victory";
     S.unlocked = Math.max(S.unlocked,
                           Math.min(CHAPTERS.length - 1, S.mapIndex + 1));
@@ -515,7 +589,8 @@ function settleBattle() {
   return false;
 }
 
-// ---- selection and hero orders ------------------------------------------------------------------
+/* ---------- pilihan dan perintah hero ---------- */
+
 function dropSelection() {
   S.selected = null;
   S.moveTiles = null;
@@ -526,23 +601,24 @@ function dropSelection() {
   S.forecast = null;
   S.pathPreview = null;
 }
+
+// Hitung ulang ubin gerak/serang/sembuh untuk hero terpilih.
 function syncSelectionTiles() {
   const u = S.selected;
   if (!u) {
     dropSelection();
     return;
   }
-  S.moveTiles = (!u.moved || u.extraMove > 0)
-    ? floodReach(u, u.extraMove > 0 ? u.extraMove : u.mov)
-    : null;
+  const budget = u.extraMove > 0 ? u.extraMove : u.mov;
+  S.moveTiles = (!u.moved || u.extraMove > 0) ? floodReach(u, budget) : null;
   if (S.moveTiles) S.moveTiles.delete(cellKey(u.x, u.y));
-  S.attackTiles = u.acted ? []
-    : unitsInBand(u, u.x, u.y, "enemy").map((t) => ({ x: t.x, y: t.y, unit: t }));
-  S.healTiles = u.acted ? []
-    : mendTargets(u, u.x, u.y).map((t) => ({ x: t.x, y: t.y, unit: t }));
+  const asTiles = (units) => units.map((t) => ({ x: t.x, y: t.y, unit: t }));
+  S.attackTiles = u.acted ? [] : asTiles(unitsInBand(u, u.x, u.y, "enemy"));
+  S.healTiles = u.acted ? [] : asTiles(mendTargets(u, u.x, u.y));
   S.forecast = null;
   S.pathPreview = null;
 }
+
 function pickUnit(u) {
   if (!u || !u.alive) {
     dropSelection();
@@ -555,12 +631,17 @@ function pickUnit(u) {
   syncSelectionTiles();
   AudioKit.cue("select");
 }
+
+// Hero berikutnya yang belum bertindak, berputar dari awal bila perlu.
 function nextReadyHero(after) {
   const ready = aliveOn("player").filter((u) => !u.acted);
   if (!ready.length) return null;
   if (!after) return ready[0];
   return ready.find((u) => u.id > after.id) || ready[0];
 }
+
+// Akhiri aktivasi hero: tandai selesai, periksa akhir pertempuran,
+// lalu serahkan kendali ke hero berikutnya yang masih siap.
 function closeActivation(u) {
   u.acted = true;
   u.extraMove = 0;
@@ -580,7 +661,7 @@ async function heroMove(u, node) {
   u.movedTiles += steps;
   if (u.extraMove > 0) u.extraMove = 0;
   else u.moved = true;
-  if (groundChar(u.x, u.y) === "L") {
+  if (groundChar(u.x, u.y) === "L") { // berhenti di lava itu membakar
     popText(u.px, u.py - 58, "🔥 -3 lava", "#ff9a4e", 20);
     note(u.name + " is scorched by lava (-3 HP).");
     dealDamage(u, 3, null);
@@ -595,9 +676,10 @@ async function heroMove(u, node) {
   syncSelectionTiles();
   const foes = S.attackTiles.length;
   const heals = S.healTiles.length;
-  note(u.name + " moves to " + groundAt(u.x, u.y).name.toLowerCase() +
-    (foes ? " — " + foes + " target" + (foes > 1 ? "s" : "") + " in range."
-     : heals ? " — an ally needs healing." : "."));
+  const tail = foes
+    ? " — " + foes + " target" + (foes > 1 ? "s" : "") + " in range."
+    : heals ? " — an ally needs healing." : ".";
+  note(u.name + " moves to " + groundAt(u.x, u.y).name.toLowerCase() + tail);
 }
 
 async function heroAttack(u, defender, opts) {
@@ -606,6 +688,35 @@ async function heroAttack(u, defender, opts) {
   await exchangeBlows(u, defender, opts);
   S.animating = false;
   closeActivation(u);
+}
+
+// Cleave bersama untuk hero dan musuh: semua lawan bersebelahan
+// menerima 70% damage pukulan biasa.
+async function cleaveAround(u, victims, sparkColour, popColour, waitMs) {
+  AudioKit.cue("sword");
+  sparks(u.px, u.py - 14, sparkColour, 20, 190);
+  await pause(waitMs);
+  for (const foe of victims) {
+    const dmg = Math.max(1, Math.round(strikeMath(u, foe).dmg * 0.7));
+    popText(foe.px, foe.py - 58, "-" + dmg, popColour, 23);
+    dealDamage(foe, dmg, u);
+  }
+}
+
+// Ledakan nova pada sebuah ubin: unit lawan di ubin itu dan tetangganya
+// menerima damage sihir tetap yang dikurangi separuh DEF.
+async function novaBlast(u, tile, victims, colour, icon, popColour) {
+  const cx = Painter.midX(tile.x);
+  const cy = Painter.midY(tile.y);
+  sparks(cx, cy - 10, colour, 42, 240);
+  sparks(cx, cy - 10, "#ffd23e", 24, 160);
+  S.shakeUntil = performance.now() + 340;
+  await pause(320);
+  for (const foe of victims) {
+    const dmg = Math.max(3, 8 - Math.floor(foe.def / 2));
+    popText(foe.px, foe.py - 58, icon + " -" + dmg, popColour, 23);
+    dealDamage(foe, dmg, u);
+  }
 }
 
 async function heroPower(u, targetTile) {
@@ -619,14 +730,7 @@ async function heroPower(u, targetTile) {
     case "cleave": {
       const foes = aliveOn("enemy")
         .filter((t) => manhattan(u.x, u.y, t.x, t.y) === 1);
-      AudioKit.cue("sword");
-      sparks(u.px, u.py - 14, "#ffd23e", 20, 190);
-      await pause(260);
-      for (const foe of foes) {
-        const dmg = Math.max(1, Math.round(strikeMath(u, foe).dmg * 0.7));
-        popText(foe.px, foe.py - 58, "-" + dmg, "#ffd23e", 23);
-        dealDamage(foe, dmg, u);
-      }
+      await cleaveAround(u, foes, "#ffd23e", "#ffd23e", 260);
       awardXp(u, 14);
       await pause(340);
       S.animating = false;
@@ -656,19 +760,9 @@ async function heroPower(u, targetTile) {
     }
     case "nova": {
       AudioKit.cue("nova");
-      const cx = Painter.midX(targetTile.x);
-      const cy = Painter.midY(targetTile.y);
-      sparks(cx, cy - 10, "#ff8a3e", 42, 240);
-      sparks(cx, cy - 10, "#ffd23e", 24, 160);
-      S.shakeUntil = performance.now() + 340;
-      await pause(320);
       const foes = aliveOn("enemy").filter((t) =>
         manhattan(targetTile.x, targetTile.y, t.x, t.y) <= 1);
-      for (const foe of foes) {
-        const dmg = Math.max(3, 8 - Math.floor(foe.def / 2));
-        popText(foe.px, foe.py - 58, "🔥 -" + dmg, "#ff9a4e", 23);
-        dealDamage(foe, dmg, u);
-      }
+      await novaBlast(u, targetTile, foes, "#ff8a3e", "🔥", "#ff9a4e");
       awardXp(u, 14);
       await pause(340);
       S.animating = false;
@@ -687,7 +781,7 @@ async function heroPower(u, targetTile) {
   }
 }
 
-// Targeted powers arm a gold-tile picker; the rest fire at once.
+// Kemampuan bersasaran memasang pemilih ubin emas; sisanya langsung jalan.
 function primePower(u) {
   const power = ARCHETYPES[u.cls].ability;
   if (power.id === "pierce") {
@@ -717,18 +811,26 @@ function primePower(u) {
   }
 }
 
-// ---- enemy AI -------------------------------------------------------------------------------------
-// Each enemy scores every tile it can reach: expected damage and kill
-// value, how prized the target is (healers and mages first), the
-// counterattack it would eat, terrain cover, and — when nothing is in
-// range — simply closing the distance.
+/* ---------- AI musuh ---------- */
+
+/*
+ * Tiap musuh menilai semua ubin yang bisa dicapainya: damage yang
+ * diharapkan dan nilai membunuh, seberapa berharga sasarannya (penyembuh
+ * dan mage didahulukan), serangan balasan yang akan diterimanya,
+ * perlindungan medan, dan — bila tidak ada yang terjangkau — sekadar
+ * memperpendek jarak. Boss menahan posisi di giliran-giliran awal.
+ */
 function enemyPlan(u) {
   const heroes = aliveOn("player");
   if (!heroes.length) return null;
   const reach = floodReach(u, u.mov);
-  const bossHolding = ARCHETYPES[u.cls].boss && S.turn < 3 &&
-    Math.min.apply(null, heroes.map((h) => manhattan(u.x, u.y, h.x, h.y))) > 5;
+  const nearestHero = Math.min.apply(null,
+    heroes.map((h) => manhattan(u.x, u.y, h.x, h.y)));
+  const bossHolding = ARCHETYPES[u.cls].boss && S.turn < 3 && nearestHero > 5;
   let best = null;
+  const consider = (node, target, score) => {
+    if (!best || score > best.score) best = { node, target, score };
+  };
   for (const node of reach.values()) {
     const ground = groundAt(node.x, node.y);
     const cover = ground.def * 2.6 + ground.avoid * 0.16;
@@ -736,7 +838,7 @@ function enemyPlan(u) {
     const targets = unitsInBand(u, node.x, node.y, "player");
     if (targets.length && !bossHolding) {
       for (const t of targets) {
-        // Score the strike as if already standing on the node.
+        // Nilai pukulannya seolah sudah berdiri di ubin tujuan.
         const homeX = u.x;
         const homeY = u.y;
         u.x = node.x;
@@ -749,26 +851,46 @@ function enemyPlan(u) {
         u.y = homeY;
         let score = strike.dmg * (strike.hit / 100) * 3 +
                     cover - lavaPenalty - counterRisk;
-        if (strike.dmg >= t.hp) score += 46;                 // secure the kill
-        if (ARCHETYPES[t.cls].healer) score += 17;            // hunt the healer
+        if (strike.dmg >= t.hp) score += 46; // amankan bunuhnya
+        if (ARCHETYPES[t.cls].healer) score += 17; // buru penyembuhnya
         if (t.cls === "mage" || t.cls === "archer") score += 11;
-        score += (1 - t.hp / t.maxHp) * 15;                   // finish the wounded
+        score += (1 - t.hp / t.maxHp) * 15; // selesaikan yang terluka
         if (u.cd <= 0 && ARCHETYPES[u.cls].ability.id === "cleave") {
           const adjacent = heroes.filter((h) =>
             manhattan(node.x, node.y, h.x, h.y) === 1).length;
           if (adjacent >= 2) score += 20;
         }
-        if (!best || score > best.score) best = { node, target: t, score };
+        consider(node, t, score);
       }
     } else {
       const nearest = Math.min.apply(null,
         heroes.map((h) => manhattan(node.x, node.y, h.x, h.y)));
       let score = -nearest * 4.2 + cover - lavaPenalty - node.cost * 0.15;
       if (bossHolding) score = -manhattan(node.x, node.y, u.x, u.y) * 6 + cover;
-      if (!best || score > best.score) best = { node, target: null, score };
+      consider(node, null, score);
     }
   }
   return best;
+}
+
+// Ubin ledakan nova musuh: gugus hero terpadat dalam jangkauan 1–2,
+// hanya bila mengenai sekurang-kurangnya dua hero.
+function densestBlastTile(u) {
+  let blastTile = null;
+  let blastCount = 1;
+  for (let x = 0; x < GRID_W; x++) {
+    for (let y = 0; y < GRID_H; y++) {
+      const d = manhattan(u.x, u.y, x, y);
+      if (d > 2 || d < 1) continue;
+      const n = aliveOn("player")
+        .filter((t) => manhattan(x, y, t.x, t.y) <= 1).length;
+      if (n > blastCount) {
+        blastCount = n;
+        blastTile = { x, y };
+      }
+    }
+  }
+  return blastTile;
 }
 
 async function enemyActivation(u) {
@@ -791,31 +913,10 @@ async function enemyActivation(u) {
   if (u.cd <= 0 && power.id === "cleave" && heroesBeside().length >= 2) {
     u.cd = power.cd;
     note(u.name + " uses " + power.name + "!");
-    AudioKit.cue("sword");
-    sparks(u.px, u.py - 14, "#ff8a6a", 20, 190);
-    await pause(280);
-    for (const foe of heroesBeside()) {
-      const dmg = Math.max(1, Math.round(strikeMath(u, foe).dmg * 0.7));
-      popText(foe.px, foe.py - 58, "-" + dmg, "#ffb0a0", 23);
-      dealDamage(foe, dmg, u);
-    }
+    await cleaveAround(u, heroesBeside(), "#ff8a6a", "#ffb0a0", 280);
     await pause(360);
   } else if (u.cd <= 0 && power.id === "nova") {
-    // Blast the densest cluster of heroes within reach.
-    let blastTile = null;
-    let blastCount = 1;
-    for (let x = 0; x < GRID_W; x++) {
-      for (let y = 0; y < GRID_H; y++) {
-        const d = manhattan(u.x, u.y, x, y);
-        if (d > 2 || d < 1) continue;
-        const n = aliveOn("player")
-          .filter((t) => manhattan(x, y, t.x, t.y) <= 1).length;
-        if (n > blastCount) {
-          blastCount = n;
-          blastTile = { x, y };
-        }
-      }
-    }
+    const blastTile = densestBlastTile(u);
     if (blastTile) {
       u.cd = power.cd;
       note(u.name + " uses " + power.name + "!");
@@ -848,26 +949,8 @@ async function enemyActivation(u) {
   S.acting = null;
 }
 
-async function enemyPhase() {
-  S.phase = "enemy";
-  S.animating = true;
-  dropSelection();
-  showBanner("ENEMY TURN", "Hold the line!", "#e85d4f", 1300);
-  AudioKit.cue("enemyHorn");
-  await pause(950);
-  const order = aliveOn("enemy").slice()
-    .sort((a, b) => b.spd - a.spd || a.id - b.id);
-  for (const u of order) {
-    if (!u.alive || S.screen !== "battle") continue;
-    await enemyActivation(u);
-    await pause(160);
-    if (settleBattle()) {
-      S.animating = false;
-      return;
-    }
-  }
-  // Reinforcements pour in as the heroes' next turn begins.
-  S.turn += 1;
+// Pasukan bantuan yang dijadwalkan giliran ini masuk ke medan.
+async function spawnReinforcements() {
   for (const reinforcement of S.map.reinforcements) {
     if (reinforcement.turn !== S.turn) continue;
     for (const spec of reinforcement.units) {
@@ -883,7 +966,10 @@ async function enemyPhase() {
     note("Enemy reinforcements arrive!");
     await pause(1100);
   }
-  // Fresh hero turn: reset flags, tick cooldowns, fort mending.
+}
+
+// Giliran hero baru: reset bendera, kurangi cooldown, benteng menyembuhkan.
+function beginHeroTurn() {
   for (const u of S.units) {
     u.acted = false;
     u.moved = false;
@@ -906,13 +992,39 @@ async function enemyPhase() {
   if (first) pickUnit(first);
 }
 
+async function enemyPhase() {
+  S.phase = "enemy";
+  S.animating = true;
+  dropSelection();
+  showBanner("ENEMY TURN", "Hold the line!", "#e85d4f", 1300);
+  AudioKit.cue("enemyHorn");
+  await pause(950);
+  const order = aliveOn("enemy")
+    .sort((a, b) => b.spd - a.spd || a.id - b.id);
+  for (const u of order) {
+    if (!u.alive || S.screen !== "battle") continue;
+    await enemyActivation(u);
+    await pause(160);
+    if (settleBattle()) {
+      S.animating = false;
+      return;
+    }
+  }
+  // Bantuan masuk saat giliran hero berikutnya dimulai.
+  S.turn += 1;
+  await spawnReinforcements();
+  beginHeroTurn();
+}
+
 function passTurn() {
   if (S.phase !== "player" || S.animating || S.screen !== "battle") return;
   AudioKit.cue("click");
   enemyPhase();
 }
 
-// ---- input --------------------------------------------------------------------------------------
+/* ---------- input ---------- */
+
+// Posisi pointer dalam koordinat canvas 1280×720, berapa pun ukuran tampilnya.
 function pointerPos(evt) {
   const rect = board.getBoundingClientRect();
   return {
@@ -920,12 +1032,14 @@ function pointerPos(evt) {
     y: (evt.clientY - rect.top) * (720 / rect.height),
   };
 }
+
 function cellAtPointer(p) {
   const x = Math.floor((p.x - ORIGIN_X) / CELL);
   const y = Math.floor((p.y - ORIGIN_Y) / CELL);
   return insideGrid(x, y) ? { x, y } : null;
 }
 
+// Aksi tombol panel dan lembar; id-nya didaftarkan Painter saat menggambar.
 function onButton(id) {
   AudioKit.wake();
   switch (id) {
@@ -1003,15 +1117,18 @@ function onButton(id) {
   }
 }
 
+// Klik pada ubin papan: sasaran kemampuan, serang, sembuh, tunggu,
+// bergerak, atau memilih hero lain — urutan pemeriksaannya penting.
 async function onCellClick(cell) {
   if (S.screen !== "battle" || S.phase !== "player" || S.animating) return;
   S.cursor = { x: cell.x, y: cell.y };
   const clicked = occupant(cell.x, cell.y);
   const u = S.selected;
+  const tileHere = (tiles) =>
+    tiles.find((t) => t.x === cell.x && t.y === cell.y);
 
   if (S.abilityMode && u) {
-    const hit = S.abilityTiles
-      .find((t) => t.x === cell.x && t.y === cell.y);
+    const hit = tileHere(S.abilityTiles);
     if (hit) {
       await heroPower(u, hit);
       return;
@@ -1022,12 +1139,12 @@ async function onCellClick(cell) {
     return;
   }
   if (u && !u.acted) {
-    const foe = S.attackTiles.find((t) => t.x === cell.x && t.y === cell.y);
+    const foe = tileHere(S.attackTiles);
     if (foe) {
       await heroAttack(u, foe.unit);
       return;
     }
-    const ally = S.healTiles.find((t) => t.x === cell.x && t.y === cell.y);
+    const ally = tileHere(S.healTiles);
     if (ally) {
       S.animating = true;
       await mendAlly(u, ally.unit, ARCHETYPES[u.cls].heal);
@@ -1057,6 +1174,7 @@ async function onCellClick(cell) {
   AudioKit.cue("error");
 }
 
+// Gerakan mouse memperbarui hover, pratinjau jalur, dan ramalan duel.
 board.addEventListener("mousemove", (evt) => {
   const p = pointerPos(evt);
   S.mouse = p;
@@ -1075,10 +1193,13 @@ board.addEventListener("mousemove", (evt) => {
   }
   if (S.abilityMode === "pierce") {
     const shot = S.abilityTiles.find((t) => t.x === cell.x && t.y === cell.y);
-    if (shot) S.forecast = buildForecast(S.selected, shot.unit, { pierce: true });
+    if (shot) {
+      S.forecast = buildForecast(S.selected, shot.unit, { pierce: true });
+    }
   }
 });
 
+// Klik: tombol paling atas yang kena menang; selain itu ubin papan.
 board.addEventListener("click", (evt) => {
   AudioKit.wake();
   const p = pointerPos(evt);
@@ -1098,6 +1219,13 @@ board.addEventListener("click", (evt) => {
   const cell = cellAtPointer(p);
   if (cell) onCellClick(cell);
 });
+
+const CURSOR_STEPS = {
+  arrowup: [0, -1], w: [0, -1],
+  arrowdown: [0, 1], s: [0, 1],
+  arrowleft: [-1, 0], a: [-1, 0],
+  arrowright: [1, 0], d: [1, 0],
+};
 
 window.addEventListener("keydown", (evt) => {
   const k = evt.key.toLowerCase();
@@ -1129,16 +1257,10 @@ window.addEventListener("keydown", (evt) => {
     return;
   }
   if (S.screen !== "battle") return;
-  const cursorSteps = {
-    arrowup: [0, -1], w: [0, -1],
-    arrowdown: [0, 1], s: [0, 1],
-    arrowleft: [-1, 0], a: [-1, 0],
-    arrowright: [1, 0], d: [1, 0],
-  };
-  if (cursorSteps[k]) {
+  if (CURSOR_STEPS[k]) {
     evt.preventDefault();
-    S.cursor.x = clampNum(S.cursor.x + cursorSteps[k][0], 0, GRID_W - 1);
-    S.cursor.y = clampNum(S.cursor.y + cursorSteps[k][1], 0, GRID_H - 1);
+    S.cursor.x = clampNum(S.cursor.x + CURSOR_STEPS[k][0], 0, GRID_W - 1);
+    S.cursor.y = clampNum(S.cursor.y + CURSOR_STEPS[k][1], 0, GRID_H - 1);
     S.hover = { x: S.cursor.x, y: S.cursor.y };
     S.hoverUnit = occupant(S.cursor.x, S.cursor.y);
     AudioKit.cue("cursor");
@@ -1165,7 +1287,8 @@ window.addEventListener("keydown", (evt) => {
   }
 });
 
-// ---- main loop -------------------------------------------------------------------------------------
+/* ---------- loop utama ---------- */
+
 function tick(now) {
   const dt = 1 / 60;
   S.particles = S.particles.filter((p) => now - p.born < p.life);
@@ -1181,9 +1304,9 @@ function tick(now) {
 requestAnimationFrame(tick);
 
 /*
- * A small hook for automated playtests: read state, jump to a chapter,
- * change animation speed. Nothing here is reachable from mouse or
- * keyboard, so it cannot affect a human game.
+ * Kait kecil untuk playtest otomatis: baca state, lompat ke bab,
+ * ubah kecepatan animasi. Tidak ada yang bisa dicapai dari mouse atau
+ * keyboard di sini, jadi permainan manusia tidak terpengaruh.
  */
 window.EMBERFALL = {
   G: S,
